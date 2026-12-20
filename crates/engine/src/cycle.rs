@@ -13,7 +13,9 @@
 //! while a scan runs.
 
 use dyetrace_core::image::{Image, Rgb};
-use dyetrace_core::{label, markers, offsets, palette, search, CAP_H, CAP_W, MAX_TARGETS, MIN_SLOTS};
+use dyetrace_core::{
+    label, markers, offsets, palette, search, CAP_H, CAP_W, MAX_TARGETS, MIN_SLOTS,
+};
 use dyetrace_platform::traits::{GameWindow, Mouse, Rect, Screen, WindowId};
 
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -22,17 +24,17 @@ use std::thread::sleep;
 use std::time::Duration;
 
 /// How long to wait for the dye palette to appear.
-const GRADIENT_WAIT: Duration = Duration::from_millis(100);
+const GRADIENT_WAIT: Duration = Duration::from_millis(1000);
 /// How long to wait for the client to redraw after an action.
 const SETTLE: Duration = Duration::from_millis(100);
 /// How many times to nudge the pointer while waiting for the legend.
-const LEGEND_TRIES: usize = 4;
+const LEGEND_TRIES: usize = 8;
 /// How often a wait for the client to redraw looks again, and how many looks it
-/// gets: about a third of a second before a click is called swallowed.
+/// gets: about half a second before a click is called swallowed.
 const GRAB_PAUSE: Duration = Duration::from_millis(60);
-const GRAB_TRIES: usize = 6;
+const GRAB_TRIES: usize = 10;
 /// How many looks are spent waiting for the button's label to change.
-const LABEL_TRIES: usize = 10;
+const LABEL_TRIES: usize = 15;
 /// How many Pick Color presses one attempt may make before giving up.
 const MAX_PRESSES: usize = 2;
 /// A grab below this percentage of saturated pixels is not a dye palette.
@@ -256,7 +258,9 @@ fn wait_for_label(
 
     for _ in 0..LABEL_TRIES {
         sleep(GRAB_PAUSE);
-        let (_, frame) = window_frame(window, screen, id)?;
+        let Some((_, frame)) = window_frame(window, screen, id) else {
+            continue;
+        };
         let label = label::read(&frame, origin);
         if label != label::Label::StartDyeing {
             return Some(label);
@@ -413,8 +417,14 @@ fn read_offsets(
         sleep(Duration::from_millis(60));
 
         let pointer = pointer_on_palette(mouse, board);
-        let (_, frame) = window_frame(window, screen, id).ok_or(ScanFail::Pointer)?;
-        let live = palette_grab(&frame, board.origin).ok_or(ScanFail::Pointer)?;
+        let Some((_, frame)) = window_frame(window, screen, id) else {
+            log(&format!("    hover {attempt}: window frame unavailable"));
+            continue;
+        };
+        let Some(live) = palette_grab(&frame, board.origin) else {
+            log(&format!("    hover {attempt}: palette grab unavailable"));
+            continue;
+        };
 
         let boxes = markers::detect_boxes(&live, MAX_TARGETS);
         log(&format!(
@@ -487,12 +497,33 @@ fn prepare(
     }
 
     let mut presses = 0usize;
+    let mut frame_misses = 0usize;
+    let mut unknown_reads = 0usize;
 
     loop {
         let Some((_, frame)) = window_frame(window, screen, id) else {
-            return Err(ScanFail::NoGradient);
+            frame_misses += 1;
+            if frame_misses > LABEL_TRIES {
+                return Err(ScanFail::NoGradient);
+            }
+            sleep(GRAB_PAUSE);
+            continue;
         };
+        frame_misses = 0;
         let label = label::read(&frame, origin);
+        if label == label::Label::Unknown {
+            unknown_reads += 1;
+            if unknown_reads > LABEL_TRIES {
+                log("    the button label is unreadable - not pressing anything");
+                return Err(ScanFail::ButtonUnknown);
+            }
+            if unknown_reads == 1 {
+                log("    button reads unreadable - waiting");
+            }
+            sleep(GRAB_PAUSE);
+            continue;
+        }
+        unknown_reads = 0;
         log(&format!("    button reads {}", label.name()));
 
         let grid = match label {
@@ -557,7 +588,8 @@ pub fn scan_once(
     let id = window.find().ok_or(ScanFail::NoClient)?;
     let prep = prepare(window, screen, mouse, id, opts, &mut |_: &str| {})?;
     let need = need_for(opts, &prep);
-    let best = search::search_need(&prep.grid, &prep.table, &need, opts.variance).map(|found| found.at);
+    let best =
+        search::search_need(&prep.grid, &prep.table, &need, opts.variance).map(|found| found.at);
     let signature = prep.grid.signature();
 
     Ok(Scan {
@@ -609,7 +641,10 @@ fn cancel_roll(
         let Some(label) = wait_for_label(window, screen, id, board.origin) else {
             return false;
         };
-        log(&format!("    after cancel the button reads {}", label.name()));
+        log(&format!(
+            "    after cancel the button reads {}",
+            label.name()
+        ));
         if label != label::Label::StartDyeing {
             return true;
         }
@@ -673,11 +708,20 @@ pub fn run(
         }
         cycles += 1;
 
-        let prep = match prepare(window, screen, mouse, id, opts, &mut |line: &str| report(line)) {
+        let prep = match prepare(window, screen, mouse, id, opts, &mut |line: &str| {
+            report(line)
+        }) {
             Ok(p) => p,
             Err(ScanFail::NoGradient) => {
-                report(&format!("cycle {cycles}: the dye window is gone - stopping"));
-                return Outcome::NoClient;
+                // A roll or a redraw can hide the palette for a moment.  Wait
+                // for it to come back; only call the window gone once it stays
+                // missing for a full locate timeout.
+                report(&format!("cycle {cycles}: palette missing - waiting for it"));
+                if locate(window, screen, id).is_none() {
+                    report("no gradient - the dye window is closed or hidden");
+                    return Outcome::NoClient;
+                }
+                continue;
             }
             Err(ScanFail::NoClient) => return Outcome::NoClient,
             Err(ScanFail::Pointer) => {
@@ -685,10 +729,25 @@ pub fn run(
                 return Outcome::PointerLost { cycles };
             }
             Err(ScanFail::NoLegend) => {
-                report(&format!(
-                    "cycle {cycles}: no legend even after arming - stopping"
-                ));
-                return Outcome::NoClient;
+                // One roll without a readable legend is not a reason to end a
+                // long run: drop the chosen colour if the button shows one, or
+                // just try the same idle window again.
+                report(&format!("cycle {cycles}: no legend - rolling on"));
+                if let Some((rect, origin)) = locate(window, screen, id) {
+                    if let Some((_, frame)) = window_frame(window, screen, id) {
+                        if label::read(&frame, origin) == label::Label::StartDyeing {
+                            let board = Board { rect, origin };
+                            if !cancel_roll(window, screen, mouse, id, &board, opts, &mut |line| {
+                                report(line)
+                            }) {
+                                report("  the cancel click did not take - stopping");
+                                return Outcome::Exhausted { cycles };
+                            }
+                        }
+                    }
+                }
+                sleep(Duration::from_millis(100));
+                continue;
             }
             Err(ScanFail::ButtonUnknown) => {
                 report(&format!(
@@ -735,7 +794,11 @@ pub fn run(
                 }
                 report(&format!(
                     "  {} ({mx},{my})",
-                    if opts.dry_run { "would click" } else { "clicked" }
+                    if opts.dry_run {
+                        "would click"
+                    } else {
+                        "clicked"
+                    }
                 ));
                 return Outcome::Matched {
                     cycles,
@@ -754,9 +817,15 @@ pub fn run(
         // only state in which that click is safe.
         report("  no place holds enough of the colour - cancelling");
         window.focus(id);
-        if !cancel_roll(window, screen, mouse, id, &prep.board, opts, &mut |line: &str| {
-            report(line)
-        }) {
+        if !cancel_roll(
+            window,
+            screen,
+            mouse,
+            id,
+            &prep.board,
+            opts,
+            &mut |line: &str| report(line),
+        ) {
             report("  the cancel click did not take - stopping");
             return Outcome::Exhausted { cycles };
         }

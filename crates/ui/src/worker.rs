@@ -98,7 +98,10 @@ fn run_job(job: Job, capture: &Capture, messages: &Sender<Msg>, stop: &Arc<Atomi
                 Err(err) => send(Msg::Status(fail_text(err))),
             }
 
-            let outcome = cycle::run(&window, capture, &mouse, &opts, |_| {});
+            let mut detail = String::new();
+            let outcome = cycle::run(&window, capture, &mouse, &opts, |line| {
+                detail = line.to_string();
+            });
             send(Msg::Status(match outcome {
                 cycle::Outcome::Matched {
                     x,
@@ -121,7 +124,13 @@ fn run_job(job: Job, capture: &Capture, messages: &Sender<Msg>, stop: &Arc<Atomi
                         format!("No match after {cycles} cycle(s)")
                     }
                 }
-                cycle::Outcome::NoClient => "Client or gradient not found".to_string(),
+                cycle::Outcome::NoClient => {
+                    if detail.is_empty() {
+                        "Client or gradient not found".to_string()
+                    } else {
+                        detail
+                    }
+                }
                 cycle::Outcome::PointerLost { cycles } => {
                     format!("Pointer could not be placed in cycle {cycles}")
                 }
